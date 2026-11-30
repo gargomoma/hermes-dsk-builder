@@ -217,8 +217,14 @@ jobs:
         run: |
           set -euo pipefail
           . /etc/os-release
-          printf 'deb http://archive.ubuntu.com/ubuntu %s universe\ndeb http://archive.ubuntu.com/ubuntu %s-updates universe\ndeb http://security.ubuntu.com/ubuntu %s-security universe\n' \
-            "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" > /etc/apt/sources.list.d/hermes-universe.list
+          # arm64 packages live on ports.ubuntu.com, not archive.ubuntu.com.
+          case "$(dpkg --print-architecture)" in
+            arm64) ubuntu_uri="http://ports.ubuntu.com/ubuntu-ports" ;;
+            *) ubuntu_uri="http://archive.ubuntu.com/ubuntu" ;;
+          esac
+          printf 'deb %s %s universe\ndeb %s %s-updates universe\ndeb %s %s-security universe\n' \
+            "$ubuntu_uri" "$VERSION_CODENAME" "$ubuntu_uri" "$VERSION_CODENAME" "$ubuntu_uri" "$VERSION_CODENAME" \
+            > /etc/apt/sources.list.d/hermes-universe.list
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             ca-certificates git curl xz-utils zstd file build-essential python3 \
