@@ -1,0 +1,394 @@
+name: Hermes portable desktop
+
+# Builds unsigned, portable Hermes Desktop clients for a Hermes backend you host
+# yourself. This is NOT the signed release pipeline: it produces a Windows ZIP
+# and per-architecture Linux AppImage/tar.gz artifacts, and publishes all of
+# them in one GitHub release in THIS repository.
+#
+# The build source defaults to upstream NousResearch/hermes-agent. Set
+# source_repository to your fork to build your own changes.
+#
+# Linux is built per architecture:
+#   - x64 in Ubuntu 22.04 userland (glibc 2.35: Ubuntu 22.04 / Debian 12+)
+#   - arm64 in Ubuntu 24.04 userland (glibc 2.39: Ubuntu 24.04 / Debian 13+)
+# AppImages are single-architecture by design, so there is one per arch.
+#
+# Trigger: Actions -> "Hermes portable desktop" -> Run workflow.
+# CLI: gh workflow run desktop-portable.yml -f source_ref=main
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repository:
+        description: Repository to build
+        type: string
+        default: NousResearch/hermes-agent
+      source_ref:
+        description: Branch, tag, or full commit SHA
+        type: string
+        default: main
+      variant:
+        description: Build identity
+        type: choice
+        options: [light, default]
+        default: light
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hermes-portable-${{ inputs.source_ref || 'main' }}-${{ inputs.variant || 'light' }}
+  cancel-in-progress: true
+
+env:
+  HERMES_DESKTOP_VARIANT: ${{ inputs.variant == 'default' && '' || 'light' }}
+  SOURCE_REPOSITORY: ${{ inputs.source_repository || 'NousResearch/hermes-agent' }}
+  SOURCE_REF: ${{ inputs.source_ref || 'main' }}
+
+jobs:
+  resolve:
+    name: Resolve source commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      short: ${{ steps.meta.outputs.short }}
+      date: ${{ steps.meta.outputs.date }}
+      day: ${{ steps.meta.outputs.day }}
+      subject: ${{ steps.meta.outputs.subject }}
+      ref: ${{ steps.meta.outputs.ref }}
+      node_version: ${{ steps.pins.outputs.node_version }}
+      pnpm_version: ${{ steps.pins.outputs.pnpm_version }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          repository: ${{ inputs.source_repository || 'NousResearch/hermes-agent' }}
+          ref: ${{ inputs.source_ref || 'main' }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Record the exact commit
+        id: meta
+        shell: bash
+        env:
+          REF: ${{ inputs.source_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          {
+            printf 'sha=%s\n' "$sha"
+            printf 'short=%s\n' "${sha:0:7}"
+            printf 'date=%s\n' "$(git log -1 --format=%cI)"
+            printf 'day=%s\n' "$(git log -1 --format=%cs)"
+            printf 'subject=%s\n' "$(git log -1 --format=%s)"
+            printf 'ref=%s\n' "$REF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Read the pinned Node and pnpm versions
+        id: pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          lock = json.load(open("pm/lock.json"))
+          print("node_version=" + lock["packages"]["node"]["version"])
+          print("pnpm_version=" + lock["packages"]["pnpm"]["version"])
+          PY
+
+  build-windows:
+    name: Windows x64 portable
+    needs: resolve
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          repository: ${{ inputs.source_repository || 'NousResearch/hermes-agent' }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # 7.0.0
+        with:
+          node-version: ${{ needs.resolve.outputs.node_version }}
+
+      - name: Install the pinned pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Install outside the checkout: the repo's .npmrc is engine-strict and
+          # its package.json deliberately has no valid engines.npm range.
+          cd "$RUNNER_TEMP"
+          npm install -g "pnpm@${{ needs.resolve.outputs.pnpm_version }}"
+          pnpm --version
+
+      - name: Install the JS workspace
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Prepare the locked Electron runtime
+        shell: bash
+        run: node scripts/build/electron-runtime.mjs --source .
+
+      - name: Build the desktop app
+        shell: bash
+        env:
+          # write-build-stamp.mjs prefers GITHUB_SHA; point it at the checkout.
+          GITHUB_SHA: ${{ needs.resolve.outputs.sha }}
+          GITHUB_REF_NAME: ${{ needs.resolve.outputs.ref }}
+        run: pnpm --dir apps/desktop run build
+
+      - name: Package the portable app
+        shell: bash
+        working-directory: apps/desktop
+        run: pnpm run builder --dir --publish never --win --x64
+
+      - name: Verify the portable app
+        shell: pwsh
+        run: |
+          $root = Get-ChildItem "apps/desktop/release" -Directory -Filter "win*-unpacked" | Select-Object -First 1
+          if (-not $root) { throw "no win*-unpacked directory under apps/desktop/release" }
+          $exe = Get-ChildItem $root.FullName -Filter *.exe |
+            Where-Object { $_.Name -notlike 'elevate*' -and $_.Name -notlike 'Uninstall*' } |
+            Select-Object -First 1
+          if (-not $exe) { throw "no packaged exe under $($root.FullName)" }
+          if (Test-Path (Join-Path $root.FullName "resources/agent-payload")) {
+            throw "unexpected bundled agent payload in a desktop-only build"
+          }
+          $stamp = Get-Content (Join-Path $root.FullName "resources/install-stamp.json") -Raw | ConvertFrom-Json
+          $expected = if ($env:HERMES_DESKTOP_VARIANT -eq "light") { "light" } else { "bootstrap" }
+          if ($stamp.payload -ne $expected) { throw "stamp payload=$($stamp.payload), expected $expected" }
+          if ($stamp.commit -ne "${{ needs.resolve.outputs.sha }}") {
+            throw "stamp commit=$($stamp.commit), expected ${{ needs.resolve.outputs.sha }}"
+          }
+          "verified $($exe.Name) @ $($stamp.commit)"
+
+      - name: Zip the portable app
+        id: zip
+        shell: pwsh
+        run: |
+          $root = Get-ChildItem "apps/desktop/release" -Directory -Filter "win*-unpacked" | Select-Object -First 1
+          $stage = Join-Path $env:RUNNER_TEMP "HermesPortable"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item (Join-Path $root.FullName "*") $stage -Recurse -Force
+          $label = if ($env:HERMES_DESKTOP_VARIANT -eq "light") { "HermesLight" } else { "Hermes" }
+          $zip = Join-Path $env:RUNNER_TEMP "$label-portable-win32-x64-${{ needs.resolve.outputs.short }}.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal -Force
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-portable
+          path: ${{ steps.zip.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux:
+    name: Linux ${{ matrix.arch }} portable
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ matrix.image }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            image: ubuntu:22.04
+            alsa: libasound2
+            fuse: libfuse2
+            gtk: libgtk-3-0
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            image: ubuntu:24.04
+            alsa: libasound2t64
+            fuse: libfuse2t64
+            gtk: libgtk-3-0t64
+    steps:
+      # Container jobs start without git. Enable universe for the GTK/ALSA/FUSE
+      # runtime packages the packaged Electron app loads.
+      - name: Install container build prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          printf 'deb http://archive.ubuntu.com/ubuntu %s universe\ndeb http://archive.ubuntu.com/ubuntu %s-updates universe\ndeb http://security.ubuntu.com/ubuntu %s-security universe\n' \
+            "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" >> /etc/apt/sources.list
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates git curl xz-utils zstd file build-essential python3 \
+            libatomic1 libx11-dev libxi-dev squashfs-tools \
+            "${{ matrix.gtk }}" libnss3 libgbm1 "${{ matrix.alsa }}" "${{ matrix.fuse }}"
+          git config --system --add safe.directory '*'
+
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          repository: ${{ inputs.source_repository || 'NousResearch/hermes-agent' }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # 7.0.0
+        with:
+          node-version: ${{ needs.resolve.outputs.node_version }}
+
+      - name: Install the pinned pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Install outside the checkout: the repo's .npmrc is engine-strict and
+          # its package.json deliberately has no valid engines.npm range.
+          cd "$RUNNER_TEMP"
+          npm install -g "pnpm@${{ needs.resolve.outputs.pnpm_version }}"
+          pnpm --version
+
+      - name: Install the JS workspace
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Prepare the locked Electron runtime
+        shell: bash
+        run: node scripts/build/electron-runtime.mjs --source .
+
+      - name: Build the desktop app
+        shell: bash
+        env:
+          GITHUB_SHA: ${{ needs.resolve.outputs.sha }}
+          GITHUB_REF_NAME: ${{ needs.resolve.outputs.ref }}
+        run: pnpm --dir apps/desktop run build
+
+      - name: Package the AppImage
+        shell: bash
+        working-directory: apps/desktop
+        run: pnpm run builder --linux AppImage --${{ matrix.arch }} --publish never
+
+      - name: Verify the portable app
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(find apps/desktop/release -maxdepth 1 -type d -name 'linux*-unpacked' -print -quit)"
+          test -n "$root"
+          test -f "$root/resources/install-stamp.json"
+          test ! -e "$root/resources/agent-payload"
+          ROOT="$root" SHA="${{ needs.resolve.outputs.sha }}" python3 - <<'PY'
+          import json, os
+          stamp = json.loads(open(os.path.join(os.environ["ROOT"], "resources/install-stamp.json")).read())
+          expected = "light" if os.environ["HERMES_DESKTOP_VARIANT"] == "light" else "bootstrap"
+          assert stamp["payload"] == expected, stamp["payload"]
+          assert stamp["commit"] == os.environ["SHA"], stamp["commit"]
+          PY
+          # Prove the artifact still targets its arch's glibc floor.
+          python3 -m scripts.bundles.glibc_floor --arch "${{ matrix.arch }}" "$root"
+          # Extract the AppImage without FUSE; it must contain AppRun.
+          appimage="$(find apps/desktop/release -maxdepth 1 -name '*.AppImage' -print -quit)"
+          test -n "$appimage"
+          chmod +x "$appimage"
+          "$appimage" --appimage-extract >/dev/null
+          test -x squashfs-root/AppRun
+          rm -rf squashfs-root
+
+      - name: Stage Linux artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          short="${{ needs.resolve.outputs.short }}"
+          arch="${{ matrix.arch }}"
+          if [ "$HERMES_DESKTOP_VARIANT" = "light" ]; then stem=HermesLight; else stem=Hermes; fi
+          mkdir -p dist
+          appimage="$(find apps/desktop/release -maxdepth 1 -name '*.AppImage' -print -quit)"
+          mv "$appimage" "dist/${stem}-${short}-linux-${arch}.AppImage"
+          chmod +x "dist/${stem}-${short}-linux-${arch}.AppImage"
+          root="$(find apps/desktop/release -maxdepth 1 -type d -name 'linux*-unpacked' -print -quit)"
+          stage="$RUNNER_TEMP/${stem}-linux-${arch}"
+          mkdir -p "$stage"
+          cp -a "$root/." "$stage/"
+          tar -C "$RUNNER_TEMP" -czf "dist/${stem}-${short}-linux-${arch}.tar.gz" "${stem}-linux-${arch}"
+          ls -lh dist
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: linux-${{ matrix.arch }}-portable
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish one release
+    needs: [resolve, build-windows, build-linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          SHORT: ${{ needs.resolve.outputs.short }}
+          COMMIT_DATE: ${{ needs.resolve.outputs.date }}
+          COMMIT_DAY: ${{ needs.resolve.outputs.day }}
+          SUBJECT: ${{ needs.resolve.outputs.subject }}
+          REF: ${{ needs.resolve.outputs.ref }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$HERMES_DESKTOP_VARIANT" = "light" ]; then flavor=light; stem=HermesLight; label="Hermes Light"; else flavor=default; stem=Hermes; label="Hermes"; fi
+          slug="$(printf '%s' "$REF" | sed 's|/|-|g; s|[^A-Za-z0-9._-]|-|g')"
+          tag="portable-${flavor}-${slug}-${SHORT}"
+          title="${label} portable - ${REF} @ ${SHORT}"
+          if [ "$REF" = "main" ]; then
+            title="${label} portable - main @ ${SHORT} (${COMMIT_DAY})"
+          fi
+
+          (cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+
+          cat > release-notes.md <<EOF
+          **Source:** \`${SOURCE_REPOSITORY}@${REF}\`
+
+          **Commit:** [\`${SHORT}\`](https://github.com/${SOURCE_REPOSITORY}/commit/${SHA}) - ${SUBJECT}
+
+          **Commit date:** ${COMMIT_DATE}
+
+          **Build variant:** ${label} (remote desktop shell; no bundled Python/agent)
+
+          **Workflow run:** ${RUN_URL}
+
+          **Windows x64 (portable ZIP)**
+          - Extract \`${stem}-portable-win32-x64-${SHORT}.zip\` and run \`${label}.exe\`.
+          - Choose **Connect to existing Hermes** and enter your \`hermes serve\` URL.
+
+          **Linux x64 (AppImage / tar.gz)**
+          - AppImage: \`chmod +x ${stem}-${SHORT}-linux-x64.AppImage && ./${stem}-${SHORT}-linux-x64.AppImage\`
+          - If FUSE is unavailable: \`./${stem}-${SHORT}-linux-x64.AppImage --appimage-extract-and-run\`
+          - Fallback: extract \`${stem}-${SHORT}-linux-x64.tar.gz\` and run the binary inside.
+          - Requires glibc 2.35+ (Ubuntu 22.04 / Debian 12 or newer), x64.
+
+          **Linux arm64 (AppImage / tar.gz)**
+          - AppImage: \`chmod +x ${stem}-${SHORT}-linux-arm64.AppImage && ./${stem}-${SHORT}-linux-arm64.AppImage\`
+          - If FUSE is unavailable: \`./${stem}-${SHORT}-linux-arm64.AppImage --appimage-extract-and-run\`
+          - Fallback: extract \`${stem}-${SHORT}-linux-arm64.tar.gz\` and run the binary inside.
+          - Requires glibc 2.39+ (Ubuntu 24.04 / Debian 13 or newer), arm64.
+
+          The build is unsigned. Hermes data lives in your Hermes home (\`~/.hermes\` or \`%LOCALAPPDATA%\hermes\`) unless you set \`HERMES_HOME\`.
+          EOF
+
+          latest=()
+          if [ "$REF" = "main" ]; then
+            latest=(--latest)
+          fi
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "$title" --notes-file release-notes.md "${latest[@]}"
+          else
+            gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --title "$title" --notes-file release-notes.md "${latest[@]}"
+          fi
