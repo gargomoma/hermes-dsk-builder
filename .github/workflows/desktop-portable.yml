@@ -133,11 +133,12 @@ jobs:
 
       - name: Build the desktop app
         shell: bash
-        env:
-          # write-build-stamp.mjs prefers GITHUB_SHA; point it at the checkout.
-          GITHUB_SHA: ${{ needs.resolve.outputs.sha }}
-          GITHUB_REF_NAME: ${{ needs.resolve.outputs.ref }}
-        run: pnpm --dir apps/desktop run build
+        # GITHUB_* are runner-owned and cannot be overridden through `env:`.
+        # Pass them on the command so write-build-stamp records the source commit.
+        run: |
+          GITHUB_SHA="${{ needs.resolve.outputs.sha }}" \
+          GITHUB_REF_NAME="${{ needs.resolve.outputs.ref }}" \
+          pnpm --dir apps/desktop run build
 
       - name: Package the portable app
         shell: bash
@@ -208,15 +209,16 @@ jobs:
             fuse: libfuse2t64
             gtk: libgtk-3-0t64
     steps:
-      # Container jobs start without git. Enable universe for the GTK/ALSA/FUSE
-      # runtime packages the packaged Electron app loads.
+      # Container jobs start without git. Ubuntu 24.04 ships deb822 sources, so
+      # never append deb lines to /etc/apt/sources.list; a separate .list keeps
+      # universe available without corrupting the base source file.
       - name: Install container build prerequisites
         shell: bash
         run: |
           set -euo pipefail
           . /etc/os-release
           printf 'deb http://archive.ubuntu.com/ubuntu %s universe\ndeb http://archive.ubuntu.com/ubuntu %s-updates universe\ndeb http://security.ubuntu.com/ubuntu %s-security universe\n' \
-            "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" >> /etc/apt/sources.list
+            "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" > /etc/apt/sources.list.d/hermes-universe.list
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             ca-certificates git curl xz-utils zstd file build-essential python3 \
@@ -255,10 +257,12 @@ jobs:
 
       - name: Build the desktop app
         shell: bash
-        env:
-          GITHUB_SHA: ${{ needs.resolve.outputs.sha }}
-          GITHUB_REF_NAME: ${{ needs.resolve.outputs.ref }}
-        run: pnpm --dir apps/desktop run build
+        # GITHUB_* are runner-owned and cannot be overridden through `env:`.
+        # Pass them on the command so write-build-stamp records the source commit.
+        run: |
+          GITHUB_SHA="${{ needs.resolve.outputs.sha }}" \
+          GITHUB_REF_NAME="${{ needs.resolve.outputs.ref }}" \
+          pnpm --dir apps/desktop run build
 
       - name: Package the AppImage
         shell: bash
